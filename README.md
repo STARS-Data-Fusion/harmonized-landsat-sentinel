@@ -51,7 +51,7 @@ If you use this software in a publication, please cite the specific release/vers
 
 Suggested software citation:
 
-- Halverson, G. H., Johnson, M. C., & Davis, E. (2026). *harmonized-landsat-sentinel* (Version 2.3.0) [Computer software]. GitHub. https://github.com/STARS-Data-Fusion/harmonized-landsat-sentinel
+- Halverson, G. H., Johnson, M. C., & Davis, E. (2026). *harmonized-landsat-sentinel* (Version 2.4.0) [Computer software]. GitHub. https://github.com/STARS-Data-Fusion/harmonized-landsat-sentinel
 
 LaTeX (BibTeX) entry:
 
@@ -60,7 +60,7 @@ LaTeX (BibTeX) entry:
    author  = {Halverson, Gregory H. and Johnson, Margaret C. and Davis, Evan},
    title   = {{harmonized-landsat-sentinel}},
    year    = {2026},
-   version = {2.3.0},
+   version = {2.4.0},
    url     = {https://github.com/STARS-Data-Fusion/harmonized-landsat-sentinel},
    note    = {Computer software}
 }

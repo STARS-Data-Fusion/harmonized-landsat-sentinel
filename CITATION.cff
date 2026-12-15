@@ -16,7 +16,7 @@ authors:
     given-names: "Evan"
     email: "evan.w.davis@jpl.nasa.gov"
     affiliation: "NASA Jet Propulsion Laboratory"
-version: "2.3.0"
+version: "2.4.0"
 date-released: "2026-04-22"
 license: "Apache-2.0"
 repository-code: "https://github.com/STARS-Data-Fusion/harmonized-landsat-sentinel"
