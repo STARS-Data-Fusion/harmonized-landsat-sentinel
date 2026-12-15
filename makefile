@@ -135,7 +135,7 @@ docker-clean: docker-remove
 	docker image prune -f
 
 repomix:
-	npx repomix -o $(PACKAGE_NAME)-repomix.xml --ignore "**/*.geojson,**/*.kml,*.slurm,*.fish,**/*.ipynb,notes/**,*.egg-info/**,generate_upper_kings_*.py,*-repomix*.xml"
+	npx repomix -o $(PACKAGE_NAME)-repomix.xml --ignore "**/*.geojson,**/*.kml,**/*.ipynb,notes/**,*.egg-info/**,kings_canyon/**,*-repomix*.xml"
 
 generate-history:
 	fish -c ' \

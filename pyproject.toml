@@ -44,7 +44,7 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-exclude = ["notebooks*", "debugging*"]
+exclude = ["notebooks*", "debugging*", "kings_canyon*"]
 
 [tool.setuptools.package-data]
 harmonized_landsat_sentinel = ["*.txt"]
