@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harmonized-landsat-sentinel"
-version = "2.4.0"
+version = "2.5.0"
 description = "Harmonized Landsat Sentinel (HLS) search and download utility"
 readme = "README.md"
 authors = [
@@ -12,6 +12,10 @@ authors = [
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: OS Independent",
 ]
 dependencies = [
@@ -21,7 +25,6 @@ dependencies = [
     "matplotlib",
     "numpy",
     "pandas",
-    "pytest",
     "python-dateutil",
     "rasterio",
     "rasters>=1.18.0",
@@ -29,12 +32,19 @@ dependencies = [
     "sentinel-tiles",
     "shapely"
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
-
+[project.optional-dependencies]
+dev = [
+    "build",
+    "pytest>=6.0",
+    "pytest-cov",
+    "jupyter",
+    "twine"
+]
 
 [tool.setuptools.packages.find]
-exclude = ["notebooks*", "debugging*"]
+exclude = ["notebooks*", "debugging*", "kings_canyon*"]
 
 [tool.setuptools.package-data]
 harmonized_landsat_sentinel = ["*.txt"]
@@ -44,3 +54,6 @@ HLS = "harmonized_landsat_sentinel.CLI:main"
 
 [project.urls]
 "Homepage" = "https://github.com/STARS-Data-Fusion/harmonized-landsat-sentinel"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
