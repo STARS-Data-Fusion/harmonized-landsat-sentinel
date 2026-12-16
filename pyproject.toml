@@ -54,3 +54,5 @@ HLS = "harmonized_landsat_sentinel.CLI:main"
 
 [project.urls]
 "Homepage" = "https://github.com/STARS-Data-Fusion/harmonized-landsat-sentinel"
+[tool.pytest.ini_options]
+testpaths = ["tests"]
