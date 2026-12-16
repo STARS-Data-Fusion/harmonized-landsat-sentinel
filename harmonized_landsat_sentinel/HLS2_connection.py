@@ -1,8 +1,8 @@
-from typing import Union, List, Set, Callable, Any
+from typing import Union, List, Set, Callable, Any, Optional
 import os
-import glob
 import shutil
 import tempfile
+import threading
 from time import sleep
 from traceback import format_exception
 from os.path import abspath, expanduser, join, exists, basename, isdir
@@ -124,7 +124,11 @@ class HLS2Connection:
             username: str | None = None,
             password: str | None = None,
             retries: int = DEFAULT_RETRIES,
-            wait_seconds: float = DEFAULT_WAIT_SECONDS) -> None:
+            wait_seconds: float = DEFAULT_WAIT_SECONDS,
+            cmr_cache_directory: Optional[str] = None,
+            cmr_cache_ttl_seconds: float = DEFAULT_CMR_CACHE_TTL_SECONDS,
+            client_id: str = DEFAULT_CLIENT_ID,
+            max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS) -> None:
         """
         Initialize the HLS2Connection object.
         Args:
@@ -135,6 +139,11 @@ class HLS2Connection:
             password (str): Earthdata password (optional).
             retries (int): Number of retry attempts for failed requests.
             wait_seconds (float): Wait time between retries.
+            cmr_cache_directory (str, optional): Shared on-disk directory for CMR metadata cache.
+                Defaults to '<download_directory>/.cmr_cache'.
+            cmr_cache_ttl_seconds (float): Cache TTL in seconds (default 86400).
+            client_id (str): Client-Id header value sent to CMR.
+            max_concurrent_requests (int): Per-process outbound CMR request limit.
         """
         if target_resolution is None:
             target_resolution = DEFAULT_TARGET_RESOLUTION
@@ -152,34 +161,45 @@ class HLS2Connection:
         self.working_directory = working_directory
         self.download_directory = download_directory
         self.target_resolution = target_resolution
-        self.tile_grid = None  # Optionally implement if needed
+        self.tile_grid = None
         self.retries = retries
         self.wait_seconds = wait_seconds
+        self.cmr_cache_directory = (
+            cmr_cache_directory
+            if cmr_cache_directory is not None
+            else join(abspath(expanduser(download_directory)), ".cmr_cache")
+        )
+        self.cmr_cache_ttl_seconds = cmr_cache_ttl_seconds
+        self.client_id = client_id
+        self._semaphore = threading.Semaphore(max(1, max_concurrent_requests))
+
         # DataFrames to store listing and granule metadata
         self._listing = pd.DataFrame([], columns=["date_UTC", "tile", "sentinel", "landsat"])
         self._granules = pd.DataFrame([], columns=["ID", "sensor", "tile", "date_UTC", "granule"])
-        self.unavailable_dates = {}  # Track unavailable dates for sensors
+        self.unavailable_dates = {}
 
-        self._cleanup_orphaned_temp_files()
-
-    def _cleanup_orphaned_temp_files(self) -> None:
+    def _cleanup_directory_temp_files(self, directory: str) -> None:
         """
-        Remove any orphaned *.tmp* files or staging directories left behind by interrupted runs.
+        Remove orphaned *.tmp* files or staging directories strictly within a single
+        target granule directory (avoiding recursive full-tree filesystem scans).
         """
-        base_dir = abspath(expanduser(self.download_directory))
-        if not exists(base_dir):
+        if not exists(directory):
             return
 
-        for pattern in ("**/*.tmp", "**/*.tmp.*"):
-            for orphan in glob.glob(join(base_dir, pattern), recursive=True):
-                try:
-                    if isdir(orphan):
-                        shutil.rmtree(orphan, ignore_errors=True)
-                    else:
-                        os.remove(orphan)
-                    logger.debug(f"Removed orphaned temporary artifact: {orphan}")
-                except OSError as e:
-                    logger.debug(f"Could not remove temporary artifact {orphan}: {e}")
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if ".tmp" in entry.name:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                shutil.rmtree(entry.path, ignore_errors=True)
+                            else:
+                                os.remove(entry.path)
+                            logger.debug(f"Removed orphaned temporary artifact: {entry.path}")
+                        except OSError as e:
+                            logger.debug(f"Could not remove temporary artifact {entry.path}: {e}")
+        except OSError as e:
+            logger.debug(f"Could not scan directory {directory} for temporary artifacts: {e}")
 
     def _purge_corrupt_cached_files(self, directory: str) -> list[str]:
         """
@@ -212,6 +232,9 @@ class HLS2Connection:
         """
         target_directory = abspath(expanduser(target_directory))
         os.makedirs(target_directory, exist_ok=True)
+
+        # Clean up any leftover temp artifacts scoped to target_directory only
+        self._cleanup_directory_temp_files(target_directory)
 
         # Invalidate any pre-existing corrupt files in target_directory before downloading
         self._purge_corrupt_cached_files(target_directory)
@@ -671,12 +694,17 @@ class HLS2Connection:
             attempt_count += 1
 
             try:
-                # Query the HLS CMR for granules
+                # Query the HLS CMR for granules (with shared on-disk .cmr_cache)
                 granules = HLS_CMR_query(
                     tile=tile,
                     start_date=start_UTC,
                     end_date=end_UTC,
-                    page_size=page_size
+                    page_size=page_size,
+                    cache_directory=self.cmr_cache_directory,
+                    cache_ttl_seconds=self.cmr_cache_ttl_seconds,
+                    client_id=self.client_id,
+                    retries=self.retries,
+                    semaphore=self._semaphore,
                 )
                 break
             except Exception as e:
@@ -685,10 +713,10 @@ class HLS2Connection:
 
                 if attempt_count < self.retries:
                     sleep(self.wait_seconds)
-                    logger.warning(f"re-trying HLS server:")
+                    logger.warning("re-trying HLS server:")
                     continue
                 else:
-                    raise HLSServerUnreachable(f"HLS server un-reachable:")
+                    raise HLSServerUnreachable("HLS server un-reachable:")
 
         # Store found granules, avoiding duplicates
         self._granules = pd.concat([self._granules, granules]).drop_duplicates(subset=["ID", "date_UTC"])
@@ -704,7 +732,15 @@ class HLS2Connection:
         Returns:
             Set[date]: Set of dates with listings.
         """
-        return set(self._listing[self._listing.tile == tile].date_UTC.apply(lambda date_UTC: parser.parse(date_UTC).date()))
+        tile = tile[:5]
+        tile_rows = self._listing[self._listing.tile == tile]
+        if len(tile_rows) == 0:
+            return set()
+        return {
+            d if isinstance(d, date) and not isinstance(d, datetime)
+            else date.fromisoformat(str(d)[:10])
+            for d in tile_rows.date_UTC
+        }
 
     def listing(
             self,
@@ -744,18 +780,22 @@ class HLS2Connection:
         if len(date_range_set) == 0:
             return pd.DataFrame([], columns=["date_UTC", "tile", "sentinel", "landsat"])
 
-        # If all dates are already listed, return the subset
+        # If all dates are already listed, return the subset without re-parsing timestamps
         if date_range_set <= self.dates_listed(tile):
-            listing_subset = self._listing[self._listing.tile == tile]
-            listing_subset = listing_subset[listing_subset.date_UTC.apply(lambda date_UTC: parser.parse(str(date_UTC)).date() >= start_UTC and parser.parse(str(date_UTC)).date() <= end_UTC)]
-            listing_subset = listing_subset.sort_values(by="date_UTC")
-
-            return listing_subset
+            start_str = start_UTC.strftime("%Y-%m-%d")
+            end_str = end_UTC.strftime("%Y-%m-%d")
+            listing_subset = self._listing[
+                (self._listing.tile == tile)
+                & (self._listing.date_UTC.astype(str) >= start_str)
+                & (self._listing.date_UTC.astype(str) <= end_str)
+            ]
+            return listing_subset.sort_values(by="date_UTC")
 
         logger.info(
             f"started listing available HLS2 granules at tile {cl.place(tile)} from {cl.time(start_UTC)} to {cl.time(end_UTC)}")
 
         giveup_date = datetime.utcnow().date() - timedelta(days=GIVEUP_DAYS)
+        giveup_str = giveup_date.strftime("%Y-%m-%d")
         search_start = start_UTC - timedelta(days=max(SENTINEL_REPEAT_DAYS, LANDSAT_REPEAT_DAYS))
         search_end = end_UTC
 
@@ -775,7 +815,7 @@ class HLS2Connection:
 
         sentinel_dates = set(sentinel_granules.date_UTC)
         landsat_dates = set(landsat_granules.date_UTC)
-        
+
         # Build a DataFrame of all dates in the range
         dates = pd.DataFrame({
             "date_UTC": [
@@ -792,49 +832,41 @@ class HLS2Connection:
         date_list = list(listing.date_UTC)
 
         # Sentinel missing/expected logic
-        listing["sentinel_available"] = listing.sentinel.apply(lambda sentinel: not pd.isna(sentinel))
+        listing["sentinel_available"] = listing.sentinel.notna()
 
         sentinel_dates_expected = set()
-
         for d in date_list:
             if d in sentinel_dates:
                 sentinel_dates_expected.add(d)
-
-            if (parser.parse(d).date() - timedelta(days=SENTINEL_REPEAT_DAYS)).strftime(
-                    "%Y-%m-%d") in sentinel_dates_expected:
+            prev_s30 = (date.fromisoformat(str(d)[:10]) - timedelta(days=SENTINEL_REPEAT_DAYS)).strftime("%Y-%m-%d")
+            if prev_s30 in sentinel_dates_expected:
                 sentinel_dates_expected.add(d)
 
-        listing["sentinel_expected"] = listing.date_UTC.apply(lambda date_UTC: date_UTC in sentinel_dates_expected)
-
-        listing["sentinel_missing"] = listing.apply(
-            lambda row: not row.sentinel_available and row.sentinel_expected and parser.parse(
-                str(row.date_UTC)) >= parser.parse(str(giveup_date)),
-            axis=1
+        listing["sentinel_expected"] = listing.date_UTC.isin(sentinel_dates_expected)
+        listing["sentinel_missing"] = (
+            ~listing["sentinel_available"]
+            & listing["sentinel_expected"]
+            & (listing.date_UTC.astype(str) >= giveup_str)
         )
-
         listing["sentinel"] = listing.apply(lambda row: "missing" if row.sentinel_missing else row.sentinel, axis=1)
 
         # Landsat missing/expected logic
-        listing["landsat_available"] = listing.landsat.apply(lambda landsat: not pd.isna(landsat))
+        listing["landsat_available"] = listing.landsat.notna()
 
         landsat_dates_expected = set()
-
         for d in date_list:
             if d in landsat_dates:
                 landsat_dates_expected.add(d)
-
-            if (parser.parse(d).date() - timedelta(days=LANDSAT_REPEAT_DAYS)).strftime(
-                    "%Y-%m-%d") in landsat_dates_expected:
+            prev_l30 = (date.fromisoformat(str(d)[:10]) - timedelta(days=LANDSAT_REPEAT_DAYS)).strftime("%Y-%m-%d")
+            if prev_l30 in landsat_dates_expected:
                 landsat_dates_expected.add(d)
 
-        listing["landsat_expected"] = listing.date_UTC.apply(lambda date_UTC: parser.parse(str(date_UTC)).date().strftime("%Y-%m-%d") in landsat_dates_expected)
-
-        listing["landsat_missing"] = listing.apply(
-            lambda row: not row.landsat_available and row.landsat_expected and parser.parse(
-                str(row.date_UTC)) >= parser.parse(str(giveup_date)),
-            axis=1
+        listing["landsat_expected"] = listing.date_UTC.isin(landsat_dates_expected)
+        listing["landsat_missing"] = (
+            ~listing["landsat_available"]
+            & listing["landsat_expected"]
+            & (listing.date_UTC.astype(str) >= giveup_str)
         )
-
         listing["landsat"] = listing.apply(lambda row: "missing" if row.landsat_missing else row.landsat, axis=1)
         listing = listing[["date_UTC", "tile", "sentinel", "landsat"]]
 
