@@ -1,6 +1,6 @@
 # Harmonized Landsat Sentinel (HLS) Python Search and Download Utility
 
-**Author:** [Gregory H. Halverson](https://github.com/gregory-halverson-jpl) (they/them) — [gregory.h.halverson@jpl.nasa.gov](mailto:gregory.h.halverson@jpl.nasa.gov), NASA Jet Propulsion Laboratory 329G
+**Author:** [Gregory H. Halverson](https://github.com/gregory-halverson-jpl) (they/them) — [gregory.h.halverson@jpl.nasa.gov](mailto:gregory.h.halverson@jpl.nasa.gov), NASA Jet Propulsion Laboratory 321H
 
 ## Citing This Package
 
