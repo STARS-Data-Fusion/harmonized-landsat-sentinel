@@ -30,7 +30,7 @@ except ImportError:
 from .login import login
 from .constants import *
 from .exceptions import *
-from .HLS_CMR_query import HLS_CMR_query
+from .HLS_CMR_query import HLS_CMR_query, _FileLock
 from .HLS2_sentinel_granule import HLS2SentinelGranule
 from .HLS2_landsat_granule import HLS2LandsatGranule
 from .timer import Timer
@@ -222,33 +222,66 @@ class HLS2Connection:
                         logger.error(f"Failed to delete corrupt cached file {filepath}: {e}")
         return removed
 
+    def _expected_granule_filenames(self, granule: Any) -> set[str]:
+        """Extract expected asset filenames from granule UMM RelatedUrls if available."""
+        try:
+            umm = granule.get("umm", {}) if isinstance(granule, dict) else granule["umm"]
+            urls = umm.get("RelatedUrls", [])
+            names = set()
+            for entry in urls:
+                if entry.get("Type") == "GET DATA":
+                    url = entry.get("URL", "")
+                    if url.lower().endswith((".tif", ".tiff")):
+                        names.add(basename(url.split("?")[0]))
+            return names
+        except Exception:
+            return set()
+
     def _download_granule_atomically(
             self,
             granule: earthaccess.search.DataGranule,
             target_directory: str) -> list[str]:
         """
-        Download granule files into a staging directory, verify GeoTIFF integrity,
-        and atomically move each file into target_directory via os.replace().
+        Download granule files into a staging directory under a per-granule file lock,
+        verify GeoTIFF integrity, and atomically move each file into target_directory via os.replace().
         """
         target_directory = abspath(expanduser(target_directory))
         os.makedirs(target_directory, exist_ok=True)
+        lock_path = join(target_directory, ".download.lock")
 
-        # Clean up any leftover temp artifacts scoped to target_directory only
-        self._cleanup_directory_temp_files(target_directory)
+        with _FileLock(lock_path):
+            # Clean up any leftover temp artifacts scoped to target_directory only
+            self._cleanup_directory_temp_files(target_directory)
 
-        # Invalidate any pre-existing corrupt files in target_directory before downloading
-        self._purge_corrupt_cached_files(target_directory)
+            # Invalidate any pre-existing corrupt files in target_directory before downloading
+            self._purge_corrupt_cached_files(target_directory)
 
-        staging_dir = tempfile.mkdtemp(prefix=".download.tmp.", dir=target_directory)
-        final_paths = []
-
-        try:
-            # Hard-link or copy already-verified files into staging so earthaccess skips valid bands
-            existing_valid = {}
-            for fname in os.listdir(target_directory):
-                fpath = join(target_directory, fname)
-                if os.path.isfile(fpath) and not fname.startswith(".download.tmp"):
+            # Double-checked fast path: if a concurrent worker already downloaded all
+            # expected valid files while we waited on .download.lock, skip re-downloading.
+            expected_names = self._expected_granule_filenames(granule)
+            if expected_names:
+                already_valid = []
+                for fname in sorted(expected_names):
+                    fpath = join(target_directory, fname)
                     if _validate_geotiff(fpath):
+                        already_valid.append(fpath)
+                if len(already_valid) == len(expected_names):
+                    logger.debug(
+                        f"All {len(already_valid)} granule assets already validated in {target_directory}"
+                    )
+                    return already_valid
+
+            staging_dir = tempfile.mkdtemp(prefix=".download.tmp.", dir=target_directory)
+            final_paths = []
+
+            try:
+                # Hard-link or copy already-verified files into staging so earthaccess skips valid bands
+                existing_valid = {}
+                for fname in os.listdir(target_directory):
+                    if fname.startswith(".download."):
+                        continue
+                    fpath = join(target_directory, fname)
+                    if os.path.isfile(fpath) and _validate_geotiff(fpath):
                         staged_existing = join(staging_dir, fname)
                         try:
                             os.link(fpath, staged_existing)
@@ -256,29 +289,29 @@ class HLS2Connection:
                             shutil.copy2(fpath, staged_existing)
                         existing_valid[fname] = fpath
 
-            downloaded_paths = earthaccess.download(granule, staging_dir)
+                downloaded_paths = earthaccess.download(granule, staging_dir)
 
-            for item in downloaded_paths:
-                if isinstance(item, Exception):
-                    raise HLSDownloadFailed("Error when downloading HLS2 files") from item
+                for item in downloaded_paths:
+                    if isinstance(item, Exception):
+                        raise HLSDownloadFailed("Error when downloading HLS2 files") from item
 
-                staged_file = str(item)
-                fname = basename(staged_file)
-                final_file = join(target_directory, fname)
+                    staged_file = str(item)
+                    fname = basename(staged_file)
+                    final_file = join(target_directory, fname)
 
-                # If this file was newly downloaded (not one of our pre-validated links), validate it
-                if fname not in existing_valid:
-                    if not _validate_geotiff(staged_file):
-                        raise HLSDownloadFailed(
-                            f"Downloaded file failed GeoTIFF integrity check: {staged_file}"
-                        )
-                    os.replace(staged_file, final_file)
+                    # If this file was newly downloaded (not one of our pre-validated links), validate it
+                    if fname not in existing_valid:
+                        if not _validate_geotiff(staged_file):
+                            raise HLSDownloadFailed(
+                                f"Downloaded file failed GeoTIFF integrity check: {staged_file}"
+                            )
+                        os.replace(staged_file, final_file)
 
-                final_paths.append(final_file)
+                    final_paths.append(final_file)
 
-            return final_paths
-        finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
+                return final_paths
+            finally:
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     def _retrieve_granule_with_retry(
             self,

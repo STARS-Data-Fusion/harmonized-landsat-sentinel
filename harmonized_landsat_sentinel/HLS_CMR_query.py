@@ -1,8 +1,10 @@
+import errno
 import hashlib
 import json
 import logging
 import os
 import random
+import socket
 import tempfile
 import threading
 import time
@@ -30,20 +32,100 @@ logger = logging.getLogger(__name__)
 
 _REQUEST_SEMAPHORE = threading.Semaphore(DEFAULT_MAX_CONCURRENT_REQUESTS)
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_FLOCK_UNSUPPORTED_ERRNOS = {
+    getattr(errno, "ENOLCK", 37),
+    getattr(errno, "EOPNOTSUPP", 95),
+    getattr(errno, "ENOTSUP", 95),
+    getattr(errno, "ENOSYS", 38),
+}
 
 
 class _FileLock:
-    """Cross-platform advisory file lock for double-checked disk cache writes."""
+    """
+    Cross-platform advisory file lock with timeout-bounded fcntl.flock() and
+    automatic O_CREAT | O_EXCL stale-lock fallback for degraded NFS/HPC mounts.
+    """
 
-    def __init__(self, lock_path: str):
+    def __init__(
+        self,
+        lock_path: str,
+        timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+        stale_seconds: float = DEFAULT_STALE_LOCK_SECONDS,
+    ):
         self.lock_path = lock_path
+        self.timeout_seconds = timeout_seconds
+        self.stale_seconds = stale_seconds
         self._fd = None
+        self._excl_path: Optional[str] = None
+
+    def _acquire_excl_lock(self, excl_path: str, deadline: float) -> bool:
+        while True:
+            try:
+                fd = os.open(excl_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+                payload = json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "host": socket.gethostname(),
+                        "ts": time.time(),
+                    }
+                ).encode("utf-8")
+                os.write(fd, payload)
+                os.close(fd)
+                self._excl_path = excl_path
+                return True
+            except FileExistsError:
+                try:
+                    age = time.time() - os.path.getmtime(excl_path)
+                    if age > self.stale_seconds:
+                        logger.warning(f"Evicting stale lockfile ({age:.1f}s old): {excl_path}")
+                        os.remove(excl_path)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(random.uniform(0.02, 0.1))
+            except OSError as e:
+                logger.debug(f"Exclusive lock creation error for {excl_path}: {e}")
+                return False
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.lock_path), exist_ok=True)
-        self._fd = open(self.lock_path, "a+")
+        deadline = time.monotonic() + max(0.05, self.timeout_seconds)
+        excl_path = f"{self.lock_path}.excl"
+
         if fcntl is not None:
-            fcntl.flock(self._fd.fileno(), fcntl.LOCK_EX)
+            self._fd = open(self.lock_path, "a+")
+            while True:
+                try:
+                    fcntl.flock(self._fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        logger.warning(
+                            f"Timed out waiting for flock on {self.lock_path}; "
+                            f"falling back to O_EXCL lock"
+                        )
+                        self._fd.close()
+                        self._fd = None
+                        break
+                    time.sleep(random.uniform(0.01, 0.05))
+                except OSError as e:
+                    self._fd.close()
+                    self._fd = None
+                    if e.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                        logger.warning(
+                            f"flock unsupported on {self.lock_path} (errno={e.errno}); "
+                            f"falling back to O_EXCL lock"
+                        )
+                    else:
+                        logger.warning(
+                            f"flock failed on {self.lock_path} ({e}); falling back to O_EXCL lock"
+                        )
+                    break
+
+        if not self._acquire_excl_lock(excl_path, deadline):
+            logger.warning(f"Proceeding after lock timeout on {self.lock_path}")
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -54,6 +136,14 @@ class _FileLock:
             finally:
                 self._fd.close()
                 self._fd = None
+        if self._excl_path is not None:
+            try:
+                if exists(self._excl_path):
+                    os.remove(self._excl_path)
+            except OSError:
+                pass
+            finally:
+                self._excl_path = None
 
 
 def _reconstruct_data_granule(item: dict[str, Any]) -> Any:
