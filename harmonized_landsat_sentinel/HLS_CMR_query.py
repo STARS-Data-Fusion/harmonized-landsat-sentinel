@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import date, datetime
 from os.path import abspath, exists, expanduser, join
-from typing import Any, List, Optional, Sequence, Union
+from typing import Any, Optional, Sequence, Union
 
 import earthaccess
 import pandas as pd
@@ -169,18 +169,19 @@ class _FileLock:
 
 class _CrossProcessConcurrencyGate:
     """
-    File-slot lease gate bounding aggregate in-flight CMR requests across OS processes.
+    File-slot lease gate bounding aggregate in-flight CMR requests across OS processes
+    according to a caller-supplied concurrency_quota.
     """
 
     def __init__(
         self,
         gate_directory: Optional[str],
-        max_slots: int = DEFAULT_GLOBAL_MAX_CONCURRENT_REQUESTS,
+        concurrency_quota: int = DEFAULT_CONCURRENCY_QUOTA,
         timeout_seconds: float = DEFAULT_CROSS_PROCESS_GATE_TIMEOUT_SECONDS,
         slot_ttl_seconds: float = DEFAULT_CROSS_PROCESS_SLOT_TTL_SECONDS,
     ):
         self.gate_directory = abspath(expanduser(gate_directory)) if gate_directory else None
-        self.max_slots = max(1, int(max_slots))
+        self.concurrency_quota = max(1, int(concurrency_quota))
         self.timeout_seconds = max(0.1, float(timeout_seconds))
         self.slot_ttl_seconds = max(5.0, float(slot_ttl_seconds))
         self._slot_path: Optional[str] = None
@@ -215,7 +216,7 @@ class _CrossProcessConcurrencyGate:
 
         while True:
             self._evict_stale_slots()
-            for slot_idx in range(self.max_slots):
+            for slot_idx in range(self.concurrency_quota):
                 candidate = join(slots_dir, f"slot_{slot_idx:03d}.lease")
                 try:
                     fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
@@ -230,7 +231,7 @@ class _CrossProcessConcurrencyGate:
             if time.monotonic() >= deadline:
                 logger.warning(
                     f"Cross-process CMR gate timed out after {self.timeout_seconds:.1f}s "
-                    f"(max_slots={self.max_slots}); proceeding with jittered backoff"
+                    f"(concurrency_quota={self.concurrency_quota}); proceeding with jittered backoff"
                 )
                 time.sleep(random.uniform(0.05, 0.25))
                 return self
@@ -469,14 +470,17 @@ def HLS_CMR_query(
         semaphore: Optional[threading.Semaphore] = None,
         collections: Optional[Sequence[str]] = None,
         granule_ids: Optional[Sequence[str]] = None,
-        global_max_concurrent_requests: int = DEFAULT_GLOBAL_MAX_CONCURRENT_REQUESTS,
+        concurrency_quota: int = DEFAULT_CONCURRENCY_QUOTA,
         enable_cross_process_gate: bool = True) -> pd.DataFrame:
     """Function to search for HLS at tile in date range with shared disk caching and gating."""
     concept_ids = _resolve_concept_ids(collections)
     start_temporal = _normalize_temporal_bound(start_date, is_end=False)
     end_temporal = _normalize_temporal_bound(end_date, is_end=True)
     gate_dir = cache_directory if enable_cross_process_gate else None
-    gate = _CrossProcessConcurrencyGate(gate_directory=gate_dir, max_slots=global_max_concurrent_requests)
+    gate = _CrossProcessConcurrencyGate(
+        gate_directory=gate_dir,
+        concurrency_quota=concurrency_quota,
+    )
 
     if cache_directory is not None:
         resolved_cache_dir = abspath(expanduser(cache_directory))
