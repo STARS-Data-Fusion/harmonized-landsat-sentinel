@@ -56,23 +56,43 @@ pip install harmonized-landsat-sentinel
 
 ## NASA CMR & Endpoints
 
-`harmonized-landsat-sentinel` searches for HLS v2.0 granules (`HLSS30.v2.0` and `HLSL30.v2.0` via concept IDs `C2021957295-LPCLOUD` and `C2021957657-LPCLOUD`) using NASA's **Common Metadata Repository (CMR)** in `HLS_CMR_query()` and `HLS2Connection.search()`. Queries request UMM-JSON granule records with `CMR-Search-After` cursor pagination (`page_size=2000`), a `Client-Id` header (`JPL-ECOSTRESS-C3-PGE` by default), exponential backoff with jitter on transient errors (`429`, `500`, `502`, `503`, `504`), and optional on-disk caching under `.cmr_cache/`.
+`harmonized-landsat-sentinel` searches for HLS v2.0 granules (`HLSS30.v2.0` and `HLSL30.v2.0` via concept IDs `C2021957295-LPCLOUD` and `C2021957657-LPCLOUD`, or custom collections resolved through `COLLECTION_CONCEPT_MAP`) using NASA's **Common Metadata Repository (CMR)** in `HLS_CMR_query()` and `HLS2Connection.search()`. Queries request UMM-JSON granule records with `CMR-Search-After` cursor pagination (`page_size=2000`), a configurable `Client-Id` header (`DEFAULT_CLIENT_ID = "hls-client"`), exponential backoff with jitter on transient errors (`429`, `500`, `502`, `503`, `504`), per-thread pooled `requests.Session` reuse (`_get_pooled_session()`), and optional on-disk caching under `.cmr_cache/`.
 
 * **Active Query Endpoint (`CMR_UMM_JSON_URL`):** `https://cmr.earthdata.nasa.gov/search/granules.umm_json` — queried via HTTP `GET` to retrieve UMM-JSON granule metadata and reconstruct `DataGranule` objects for `earthaccess` downloads.
-
 * **Base Search Endpoint (`CMR_SEARCH_URL`):** `https://cmr.earthdata.nasa.gov/search` — defined as the base CMR search URL and assigned to `HLS2Connection.URL`.
-
 * **Additional Constants (`CMR_GRANULES_JSON_URL`, `CMR_STAC_URL`):** `https://cmr.earthdata.nasa.gov/search/granules.json` and `https://cmr.earthdata.nasa.gov/stac/LPCLOUD` are defined in `constants.py` for reference/compatibility and are not called directly in the active query path.
 
-## Concurrency & Quota Considerations
+## Concurrency Parameterization & Quota Controls
 
-Concurrent request behavior matters both for general users and for large multi-process or mission workloads:
+CMR concurrency is configured through a mission-agnostic `concurrency_quota` parameter (with optional `HLS_CONCURRENCY_QUOTA` environment fallback) rather than hardcoded account or mission tiers:
 
-* **Standard Accounts (\~30-Connection Ceiling):** General users on standard Earthdata accounts should keep concurrent CMR requests conservative (well below \~30 simultaneous connections) to avoid `429` throttling or stalls during bursty searches.
+| Parameter / Env Var | Default | Scope | Purpose |
+| :--- | :--- | :--- | :--- |
+| `concurrency_quota` / `HLS_CONCURRENCY_QUOTA` | `30` | Cross-process (shared cache dir) | Target concurrent CMR request slots leased under `<cache_directory>/.cmr_slots/slot_NNN.lease` |
+| `semaphore` / `HLS_MAX_CONCURRENT_REQUESTS` | `8` | In-process threads | Local `threading.Semaphore` cap per Python process |
+| `enable_cross_process_gate` | `True` | Query call | Enables or disables cross-process slot-lease coordination |
+| `HLS_CROSS_PROCESS_GATE_TIMEOUT_SECONDS` | `30.0` | Cross-process gate | Wait timeout before logging a warning and applying jittered backoff |
+| `HLS_CROSS_PROCESS_SLOT_TTL_SECONDS` | `120.0` | Cross-process gate | Age threshold for evicting stale `.lease` files after crashes |
+| `HLS_SESSION_POOL_SIZE` | `16` | Per-thread HTTP pool | Connection pool size for reused `requests.Session` adapters |
+| `client_id` / `DEFAULT_CLIENT_ID` | `"hls-client"` | Request header | Identifies the caller in the CMR `Client-Id` header |
+| `retries` / `cache_directory` / `cache_ttl_seconds` | `3` / `None` / `86400` | Query & cache | Retry count, shared `.cmr_cache` path, and cache entry lifetime (seconds) |
 
-* **Elevated Mission Quotas (100+ Connections & Appeals):** Mission workflows with an approved quota (such as 100 concurrent connections, or higher limits if granted by CMR Operations) can configure concurrency parameters (`max_concurrent_requests`, `retries`, `client_id`, `cmr_cache_directory`, `cmr_cache_ttl_seconds`) on `HLS2Connection` and `HLS_CMR_query()`.
+* **Standard & Elevated Accounts:** Keep `concurrency_quota` conservative (default `30`) for unadjusted accounts to avoid `429` throttling, or raise it explicitly via argument or `HLS_CONCURRENCY_QUOTA` when operating under a higher approved allowance.
+* **Multi-Process Budgeting:** When running parallel workers or job arrays against a shared cache directory, size `HLS_CONCURRENCY_QUOTA` for the aggregate worker pool so bursty queries stay coordinated.
+* **Query Filtering & Cache Keys:** `HLS_CMR_query()` accepts `collections` and `granule_ids`, including both in the SHA-256 `.cmr_cache` key so filtered queries do not collide with unfiltered entries.
 
-* **Per-Process vs. Multi-Process Limits:** Request semaphores (`threading.Semaphore`) in `HLS_CMR_query` and `HLS2Connection` bound threads *within a single process*. When running many separate OS processes in parallel, aggregate outbound CMR connections can exceed a single process's thread cap even when `.cmr_cache` reduces duplicate queries across workers.
+```python
+from harmonized_landsat_sentinel.HLS_CMR_query import HLS_CMR_query
+
+granules = HLS_CMR_query(
+    tile="11SPS",
+    start_date="2026-10-20",
+    end_date="2026-10-26",
+    collections=["HLSL30.v2.0", "HLSS30.v2.0"],
+    cache_directory="~/.cache/hls_cmr",
+    concurrency_quota=30,
+)
+```
 
 ## Skip all-NaN outputs
 
@@ -97,30 +117,20 @@ CLI:
 hls --start 2022-08-01 --end 2022-08-02 --skip-all-nan
 ```
 
-## Known Issues
+## Known Issues & Remaining Wiring
 
-Items resolved in **`2.5.0`** (`#26`, `#41`–`#45`)—such as recursive startup `glob` scans, missing shared `.cmr_cache` locking, `CMR-Search-After` / `Client-Id` / retry handling, `generate_HLS_timeseries()` directory defaults, and duplicate compatibility wrappers—have been addressed. Remaining multi-process and scaling items tracked for **`2.5.1`** include:
+Items resolved in **`2.5.0`** (`#26`, `#41`–`#45`)—such as recursive startup `glob` scans, missing shared `.cmr_cache` locking, `CMR-Search-After` / `Client-Id` / retry handling, `generate_HLS_timeseries()` directory defaults, and duplicate compatibility wrappers—have been addressed. Remaining multi-process and scaling items include:
 
-* **Process-local concurrency semaphores vs. 100+ OS processes:** Thread semaphores in `HLS_CMR_query` and `HLS2Connection` cap concurrency per process rather than across separate OS processes or job-array workers.
-
-* **Lock contention and fallback behavior under heavy load:** `_FileLock` falls back to `.excl` polling and can log a warning and proceed after timeout under severe contention or unsupported `flock` mounts.
-
-* **Cache key and query parameter alignment:** Cache keys match exact `(concept_ids, tile, start_temporal, end_temporal)` bounds (which shift when `listing()` applies its 16-day lookback window), and `HLS_CMR_query()` does not yet filter by `collections` or `IDs` passed to `HLS2Connection.search()`.
-
-* **Session reuse and download lock I/O:** `_fetch_cmr_umm_items()` opens/closes a `requests.Session` per unpooled query, and `_download_granule_atomically()` validates cached GeoTIFFs while holding `<target_directory>/.download.lock`.
-
-## Development Goals for `2.5.1`
-
-* **Three-Tier Concurrency Support:** Maintain conservative defaults suited to a \~30-connection ceiling for general users, support configurable concurrency targets (such as a 100-connection mission quota) via explicit parameters and optional environment overrides, and align configuration with ongoing CMR quota elevation requests (up to 250 connections when approved).
-
-* **Cross-Process Coordination:** Add cross-process concurrency/rate gating and bounded contention handling so 100+ concurrent processes stay within target limits without thundering-herd retries.
-
-* **Cache, Query & I/O Refinements:** Improve query/cache key reuse across overlapping windows, wire `collections`/`IDs` filtering cleanly where needed, and optimize session reuse and lock-held I/O while maintaining strict `BuildID 0700` output invariance.
+* **`HLS2Connection.search()` pass-through wiring:** `HLS_CMR_query()` now accepts `collections`, `granule_ids`, `concurrency_quota`, and `enable_cross_process_gate`, while `HLS2Connection.search()` does not yet forward all of those arguments.
+* **Gate exhaustion fallback:** When all `.cmr_slots` leases remain occupied past `HLS_CROSS_PROCESS_GATE_TIMEOUT_SECONDS`, `_CrossProcessConcurrencyGate` logs a warning, sleeps with jitter, and proceeds rather than raising, so extreme spikes can briefly exceed `concurrency_quota`.
+* **Lock contention and fallback behavior under heavy load:** `_FileLock` supports an optional `strict=True` timeout mode, while default contention handling still falls back to `.excl` polling and can warn/proceed on degraded mounts.
+* **Cache-key overlap & download lock I/O:** `HLS2Connection.listing()` expands `search_start` backward for repeat-cycle checks (producing distinct cache keys from narrower date queries), and `_download_granule_atomically()` still validates cached GeoTIFFs while holding `<target_directory>/.download.lock`.
 
 ## Release History
 
 | Version | Date | Summary |
 | :--- | :--- | :--- |
+| **`2.6.0`** | 2026-12-18 | Parameterized CMR `concurrency_quota` (env-backed via `HLS_CONCURRENCY_QUOTA`, default `30`), added `_CrossProcessConcurrencyGate` file-slot leasing, switched `DEFAULT_CLIENT_ID` to `"hls-client"`, added `COLLECTION_CONCEPT_MAP` and `granule_ids` cache-key filtering, and added per-thread pooled `requests.Session` reuse. |
 | **`2.5.0`** | 2026-12-15 | Eliminated recursive startup `glob` scans (`#41`), added shared `.cmr_cache` with `_FileLock` and atomic writes (`#42`), added `CMR-Search-After` pagination, `Client-Id`, semaphore pacing, and jittered backoff (`#43`), fixed `generate_HLS_timeseries()` default directory handling (`#44`), deduplicated compatibility modules (`#26`, `#45`), and added smoke/concurrency/recovery tests. |
 | **`2.4.0`** | 2026-11-15 | Hardened `HLS2Connection` against interrupted downloads and corrupt GeoTIFFs via block validation, atomic staging, `.tmp` cleanup, quarantine/re-download recovery, and single-sensor fallback. |
 | **`2.3.1`** | 2026-04-22 | Added `CITATION.cff`, full author metadata, and BibTeX citation instructions. |
