@@ -1,5 +1,27 @@
+import os
 from os.path import join, expanduser
 from matplotlib.colors import LinearSegmentedColormap
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return max(minimum, float(raw.strip()))
+    except ValueError:
+        return default
+
 
 DEFAULT_REMOTE = "https://hls.gsfc.nasa.gov/data/v1.4/"
 DEFAULT_WORKING_DIRECTORY = "."
@@ -36,6 +58,10 @@ CMR_STAC_URL = "https://cmr.earthdata.nasa.gov/stac/LPCLOUD"
 WORKING_DIRECTORY = "."
 TARGET_RESOLUTION = 30
 COLLECTIONS = ["HLSS30.v2.0", "HLSL30.v2.0"]
+COLLECTION_CONCEPT_MAP = {
+    "HLSL30.v2.0": "C2021957657-LPCLOUD",
+    "HLSS30.v2.0": "C2021957295-LPCLOUD",
+}
 DEFAULT_RETRIES = 3
 DEFAULT_WAIT_SECONDS = 20
 DEFAULT_DOWNLOAD_RETRIES = 3
@@ -46,9 +72,24 @@ PAGE_SIZE = 2000
 CMR_SEARCH_URL = "https://cmr.earthdata.nasa.gov/search"
 CMR_GRANULES_JSON_URL = f"{CMR_SEARCH_URL}/granules.json"
 CMR_UMM_JSON_URL = f"{CMR_SEARCH_URL}/granules.umm_json"
-DEFAULT_CLIENT_ID = "JPL-ECOSTRESS-C3-PGE"
+DEFAULT_CLIENT_ID = "hls-client"
 DEFAULT_CMR_CACHE_TTL_SECONDS = 86400
-DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+
+# Parameterized concurrency defaults (mission-agnostic)
+DEFAULT_CONCURRENCY_QUOTA = _env_int("HLS_CONCURRENCY_QUOTA", 30, minimum=1)
+DEFAULT_MAX_CONCURRENT_REQUESTS = _env_int("HLS_MAX_CONCURRENT_REQUESTS", 8, minimum=1)
+DEFAULT_CROSS_PROCESS_GATE_TIMEOUT_SECONDS = _env_float(
+    "HLS_CROSS_PROCESS_GATE_TIMEOUT_SECONDS",
+    30.0,
+    minimum=0.1,
+)
+DEFAULT_CROSS_PROCESS_SLOT_TTL_SECONDS = _env_float(
+    "HLS_CROSS_PROCESS_SLOT_TTL_SECONDS",
+    120.0,
+    minimum=5.0,
+)
+DEFAULT_SESSION_POOL_SIZE = _env_int("HLS_SESSION_POOL_SIZE", 16, minimum=1)
+
 DEFAULT_CMR_BACKOFF_BASE_SECONDS = 1.0
 DEFAULT_CMR_BACKOFF_MAX_SECONDS = 30.0
 DEFAULT_LOCK_TIMEOUT_SECONDS = 60.0
