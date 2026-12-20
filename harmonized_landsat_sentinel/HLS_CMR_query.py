@@ -96,7 +96,20 @@ class _FileLock:
                     age = time.time() - os.path.getmtime(excl_path)
                     if age > self.stale_seconds:
                         logger.warning(f"Evicting stale lockfile ({age:.1f}s old): {excl_path}")
-                        os.remove(excl_path)
+                        # Atomically move the aged file out of the lock path, then check
+                        # the moved file. A plain remove here can delete a fresh lock that
+                        # another process created between our age check and the remove.
+                        tomb = f"{excl_path}.evict.{os.getpid()}.{random.getrandbits(32)}"
+                        os.rename(excl_path, tomb)
+                        if time.time() - os.path.getmtime(tomb) > self.stale_seconds:
+                            os.remove(tomb)
+                        else:
+                            # We moved a live lock by mistake: put it back if the slot is free.
+                            try:
+                                os.link(tomb, excl_path)
+                            except FileExistsError:
+                                pass
+                            os.remove(tomb)
                         continue
                 except OSError:
                     pass
