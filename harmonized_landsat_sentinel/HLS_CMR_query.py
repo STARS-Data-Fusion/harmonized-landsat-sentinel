@@ -42,7 +42,6 @@ _FLOCK_UNSUPPORTED_ERRNOS = {
 
 
 def _get_pooled_session(pool_size: int = DEFAULT_SESSION_POOL_SIZE) -> requests.Session:
-    """Return a per-thread pooled requests.Session to reuse connections across pages."""
     session = getattr(_THREAD_LOCAL, "session", None)
     if session is None:
         session = requests.Session()
@@ -57,11 +56,6 @@ def _get_pooled_session(pool_size: int = DEFAULT_SESSION_POOL_SIZE) -> requests.
 
 
 class _FileLock:
-    """
-    Cross-platform advisory file lock with timeout-bounded fcntl.flock() and
-    automatic O_CREAT | O_EXCL stale-lock fallback for degraded NFS/HPC mounts.
-    """
-
     def __init__(
         self,
         lock_path: str,
@@ -168,22 +162,19 @@ class _FileLock:
 
 
 class _CrossProcessConcurrencyGate:
-    """
-    File-slot lease gate bounding aggregate in-flight CMR requests across OS processes
-    according to a caller-supplied concurrency_quota.
-    """
-
     def __init__(
         self,
         gate_directory: Optional[str],
         concurrency_quota: int = DEFAULT_CONCURRENCY_QUOTA,
         timeout_seconds: float = DEFAULT_CROSS_PROCESS_GATE_TIMEOUT_SECONDS,
         slot_ttl_seconds: float = DEFAULT_CROSS_PROCESS_SLOT_TTL_SECONDS,
+        strict: bool = DEFAULT_CROSS_PROCESS_GATE_STRICT,
     ):
         self.gate_directory = abspath(expanduser(gate_directory)) if gate_directory else None
         self.concurrency_quota = max(1, int(concurrency_quota))
-        self.timeout_seconds = max(0.1, float(timeout_seconds))
+        self.timeout_seconds = max(0.01, float(timeout_seconds))
         self.slot_ttl_seconds = max(5.0, float(slot_ttl_seconds))
+        self.strict = bool(strict)
         self._slot_path: Optional[str] = None
 
     def _evict_stale_slots(self) -> None:
@@ -229,13 +220,16 @@ class _CrossProcessConcurrencyGate:
                 except OSError:
                     return self
             if time.monotonic() >= deadline:
-                logger.warning(
-                    f"Cross-process CMR gate timed out after {self.timeout_seconds:.1f}s "
-                    f"(concurrency_quota={self.concurrency_quota}); proceeding with jittered backoff"
+                msg = (
+                    f"Cross-process CMR gate timed out after {self.timeout_seconds:.2f}s "
+                    f"(concurrency_quota={self.concurrency_quota})"
                 )
+                if self.strict:
+                    raise TimeoutError(msg)
+                logger.warning(f"{msg}; proceeding with jittered backoff")
                 time.sleep(random.uniform(0.05, 0.25))
                 return self
-            time.sleep(random.uniform(0.01, 0.08))
+            time.sleep(min(0.02, max(0.005, self.timeout_seconds / 10.0)))
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self._slot_path is not None:
@@ -249,7 +243,6 @@ class _CrossProcessConcurrencyGate:
 
 
 def _reconstruct_data_granule(item: dict[str, Any]) -> Any:
-    """Reconstruct an earthaccess DataGranule (or compatible dict) from UMM-JSON."""
     try:
         from earthaccess.results import DataGranule
         return DataGranule(item)
@@ -349,10 +342,6 @@ def _fetch_cmr_umm_items(
         semaphore: Optional[threading.Semaphore] = None,
         granule_ids: Optional[Sequence[str]] = None,
         cross_process_gate: Optional[_CrossProcessConcurrencyGate] = None) -> list[dict[str, Any]]:
-    """
-    Query CMR granules.umm_json using CMR-Search-After cursor pagination,
-    Client-Id identification, pooled sessions, concurrency gating, and jittered backoff.
-    """
     active_session = session if session is not None else _get_pooled_session()
     sem = semaphore if semaphore is not None else _REQUEST_SEMAPHORE
     gate = cross_process_gate if cross_process_gate is not None else _CrossProcessConcurrencyGate(None)
@@ -471,8 +460,8 @@ def HLS_CMR_query(
         collections: Optional[Sequence[str]] = None,
         granule_ids: Optional[Sequence[str]] = None,
         concurrency_quota: int = DEFAULT_CONCURRENCY_QUOTA,
-        enable_cross_process_gate: bool = True) -> pd.DataFrame:
-    """Function to search for HLS at tile in date range with shared disk caching and gating."""
+        enable_cross_process_gate: bool = True,
+        strict_gate: bool = DEFAULT_CROSS_PROCESS_GATE_STRICT) -> pd.DataFrame:
     concept_ids = _resolve_concept_ids(collections)
     start_temporal = _normalize_temporal_bound(start_date, is_end=False)
     end_temporal = _normalize_temporal_bound(end_date, is_end=True)
@@ -480,6 +469,7 @@ def HLS_CMR_query(
     gate = _CrossProcessConcurrencyGate(
         gate_directory=gate_dir,
         concurrency_quota=concurrency_quota,
+        strict=strict_gate,
     )
 
     if cache_directory is not None:

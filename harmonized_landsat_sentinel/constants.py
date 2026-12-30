@@ -23,6 +23,13 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
         return default
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 DEFAULT_REMOTE = "https://hls.gsfc.nasa.gov/data/v1.4/"
 DEFAULT_WORKING_DIRECTORY = "."
 
@@ -88,6 +95,7 @@ DEFAULT_CROSS_PROCESS_SLOT_TTL_SECONDS = _env_float(
     120.0,
     minimum=5.0,
 )
+DEFAULT_CROSS_PROCESS_GATE_STRICT = _env_bool("HLS_CROSS_PROCESS_GATE_STRICT", False)
 DEFAULT_SESSION_POOL_SIZE = _env_int("HLS_SESSION_POOL_SIZE", 16, minimum=1)
 
 DEFAULT_CMR_BACKOFF_BASE_SECONDS = 1.0
