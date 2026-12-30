@@ -55,55 +55,110 @@ def _get_pooled_session(pool_size: int = DEFAULT_SESSION_POOL_SIZE) -> requests.
     return session
 
 
+def _pid_alive(pid: Any) -> Optional[bool]:
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+
+
 class _FileLock:
+    """
+    Cross-platform advisory file lock with timeout-bounded fcntl.flock() and
+    owner-aware O_CREAT | O_EXCL fallback for degraded NFS/HPC mounts.
+    """
+
     def __init__(
         self,
         lock_path: str,
         timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
         stale_seconds: float = DEFAULT_STALE_LOCK_SECONDS,
-        strict: bool = False,
+        strict: bool = DEFAULT_LOCK_STRICT,
     ):
         self.lock_path = lock_path
-        self.timeout_seconds = timeout_seconds
-        self.stale_seconds = stale_seconds
-        self.strict = strict
+        self.timeout_seconds = max(0.05, float(timeout_seconds))
+        self.stale_seconds = max(1.0, float(stale_seconds))
+        self.strict = bool(strict)
         self._fd = None
         self._excl_path: Optional[str] = None
+        self._token: str = f"{os.getpid()}:{socket.gethostname()}:{threading.get_ident()}:{time.monotonic_ns()}"
+
+    def _try_evict_stale_excl(self, excl_path: str) -> bool:
+        try:
+            st = os.stat(excl_path)
+        except OSError:
+            return False
+        age = time.time() - st.st_mtime
+        expired = age > self.stale_seconds
+        owner_dead = False
+        if not expired and age > 5.0:
+            try:
+                with open(excl_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                if isinstance(meta, dict) and meta.get("host") == socket.gethostname():
+                    if _pid_alive(meta.get("pid")) is False:
+                        owner_dead = True
+            except Exception:
+                pass
+        if not (expired or owner_dead):
+            return False
+        quarantine_path = f"{excl_path}.stale.{os.getpid()}.{time.monotonic_ns()}"
+        try:
+            os.replace(excl_path, quarantine_path)
+            os.remove(quarantine_path)
+            reason = "dead owner PID" if owner_dead else f"{age:.1f}s old"
+            logger.warning(f"Evicted stale lockfile ({reason}): {excl_path}")
+            return True
+        except OSError:
+            try:
+                if exists(quarantine_path):
+                    os.remove(quarantine_path)
+            except OSError:
+                pass
+            return False
 
     def _acquire_excl_lock(self, excl_path: str, deadline: float) -> bool:
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "tid": threading.get_ident(),
+                "host": socket.gethostname(),
+                "token": self._token,
+                "ts": time.time(),
+            }
+        ).encode("utf-8")
+
         while True:
             try:
                 fd = os.open(excl_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-                payload = json.dumps(
-                    {
-                        "pid": os.getpid(),
-                        "host": socket.gethostname(),
-                        "ts": time.time(),
-                    }
-                ).encode("utf-8")
-                os.write(fd, payload)
-                os.close(fd)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
                 self._excl_path = excl_path
                 return True
             except FileExistsError:
-                try:
-                    age = time.time() - os.path.getmtime(excl_path)
-                    if age > self.stale_seconds:
-                        logger.warning(f"Evicting stale lockfile ({age:.1f}s old): {excl_path}")
-                        os.remove(excl_path)
-                        continue
-                except OSError:
-                    pass
+                if self._try_evict_stale_excl(excl_path):
+                    continue
                 if time.monotonic() >= deadline:
                     return False
-                time.sleep(random.uniform(0.02, 0.1))
+                time.sleep(random.uniform(0.01, 0.08))
             except OSError as e:
                 logger.debug(f"Exclusive lock creation error for {excl_path}: {e}")
                 return False
 
     def __enter__(self):
-        os.makedirs(os.path.dirname(self.lock_path), exist_ok=True)
-        deadline = time.monotonic() + max(0.05, self.timeout_seconds)
+        parent = os.path.dirname(self.lock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        deadline = time.monotonic() + self.timeout_seconds
         excl_path = f"{self.lock_path}.excl"
 
         if fcntl is not None:
@@ -114,10 +169,12 @@ class _FileLock:
                     return self
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        logger.warning(
-                            f"Timed out waiting for flock on {self.lock_path}; "
-                            f"falling back to O_EXCL lock"
-                        )
+                        msg = f"Timed out waiting for flock on {self.lock_path}"
+                        if self.strict:
+                            self._fd.close()
+                            self._fd = None
+                            raise TimeoutError(msg)
+                        logger.warning(f"{msg}; falling back to O_EXCL lock")
                         self._fd.close()
                         self._fd = None
                         break
@@ -153,7 +210,15 @@ class _FileLock:
                 self._fd = None
         if self._excl_path is not None:
             try:
-                if exists(self._excl_path):
+                owned = True
+                try:
+                    with open(self._excl_path, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    if isinstance(meta, dict) and "token" in meta:
+                        owned = meta.get("token") == self._token
+                except Exception:
+                    owned = True
+                if owned and exists(self._excl_path):
                     os.remove(self._excl_path)
             except OSError:
                 pass
@@ -162,6 +227,11 @@ class _FileLock:
 
 
 class _CrossProcessConcurrencyGate:
+    """
+    File-slot lease gate bounding aggregate in-flight CMR requests across OS processes
+    according to a caller-supplied concurrency_quota.
+    """
+
     def __init__(
         self,
         gate_directory: Optional[str],
@@ -176,19 +246,31 @@ class _CrossProcessConcurrencyGate:
         self.slot_ttl_seconds = max(5.0, float(slot_ttl_seconds))
         self.strict = bool(strict)
         self._slot_path: Optional[str] = None
+        self._token: str = f"{os.getpid()}:{threading.get_ident()}:{time.monotonic_ns()}"
 
-    def _evict_stale_slots(self) -> None:
-        if not self.gate_directory or not exists(self.gate_directory):
+    def _evict_stale_slots(self, slots_dir: str) -> None:
+        if not exists(slots_dir):
             return
         now = time.time()
         try:
-            for name in os.listdir(self.gate_directory):
+            for name in os.listdir(slots_dir):
                 if not (name.startswith("slot_") and name.endswith(".lease")):
                     continue
-                path = join(self.gate_directory, name)
+                path = join(slots_dir, name)
                 try:
-                    age = now - os.path.getmtime(path)
-                    if age > self.slot_ttl_seconds:
+                    st = os.stat(path)
+                    age = now - st.st_mtime
+                    owner_dead = False
+                    if age > 5.0:
+                        try:
+                            with open(path, "r", encoding="utf-8") as f:
+                                meta = json.load(f)
+                            if isinstance(meta, dict) and meta.get("host") == socket.gethostname():
+                                if _pid_alive(meta.get("pid")) is False:
+                                    owner_dead = True
+                        except Exception:
+                            pass
+                    if age > self.slot_ttl_seconds or owner_dead:
                         os.remove(path)
                 except OSError:
                     pass
@@ -202,17 +284,24 @@ class _CrossProcessConcurrencyGate:
         os.makedirs(slots_dir, exist_ok=True)
         deadline = time.monotonic() + self.timeout_seconds
         payload = json.dumps(
-            {"pid": os.getpid(), "host": socket.gethostname(), "ts": time.time()}
+            {
+                "pid": os.getpid(),
+                "host": socket.gethostname(),
+                "token": self._token,
+                "ts": time.time(),
+            }
         ).encode("utf-8")
 
         while True:
-            self._evict_stale_slots()
+            self._evict_stale_slots(slots_dir)
             for slot_idx in range(self.concurrency_quota):
                 candidate = join(slots_dir, f"slot_{slot_idx:03d}.lease")
                 try:
                     fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-                    os.write(fd, payload)
-                    os.close(fd)
+                    try:
+                        os.write(fd, payload)
+                    finally:
+                        os.close(fd)
                     self._slot_path = candidate
                     return self
                 except FileExistsError:
@@ -234,7 +323,15 @@ class _CrossProcessConcurrencyGate:
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self._slot_path is not None:
             try:
-                if exists(self._slot_path):
+                owned = True
+                try:
+                    with open(self._slot_path, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    if isinstance(meta, dict) and "token" in meta:
+                        owned = meta.get("token") == self._token
+                except Exception:
+                    owned = True
+                if owned and exists(self._slot_path):
                     os.remove(self._slot_path)
             except OSError:
                 pass
