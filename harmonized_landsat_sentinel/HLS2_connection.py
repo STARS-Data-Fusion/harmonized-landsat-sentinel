@@ -7,7 +7,7 @@ from time import sleep
 from traceback import format_exception
 from os.path import abspath, expanduser, join, exists, basename, isdir
 import logging
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from dateutil import parser
 
 import pandas as pd
@@ -681,7 +681,8 @@ class HLS2Connection:
         Args:
             tile (str): Tile identifier.
             start_UTC (date, datetime, or str): Start date/time.
-            end_UTC (date, datetime, or str): End date/time.
+            end_UTC (date, datetime, or str): End date/time. If omitted, search
+                the entire UTC day of start_UTC. Date-only bounds include the full day.
             collections (List[str]): List of collection names to search.
             IDs (List[str]): List of granule IDs to filter.
             page_size (int): Number of results per page.
@@ -690,26 +691,26 @@ class HLS2Connection:
         Raises:
             HLSServerUnreachable: If the server cannot be reached after retries.
         """
-        if isinstance(start_UTC, str):
-            start_UTC = parser.parse(start_UTC)
+        def parse_bound(value: date | datetime | str | None) -> date | datetime | None:
+            if isinstance(value, str):
+                parsed = parser.parse(value)
+                # An omitted time inherits the default hour; an explicit
+                # midnight (including compact T000000) stays midnight.
+                if parsed.time() == time.min and parsed.tzinfo is None:
+                    if parser.parse(value, default=parsed.replace(hour=12)).hour == 12:
+                        return parsed.date()
+                value = parsed
+            if isinstance(value, datetime) and value.tzinfo is not None:
+                return value.astimezone(timezone.utc)
+            return value
 
-            if start_UTC.time() == time(0, 0, 0):
-                start_UTC = start_UTC.date()
-
+        start_UTC = parse_bound(start_UTC)
         if end_UTC is None:
+            if isinstance(start_UTC, datetime):
+                start_UTC = start_UTC.date()
             end_UTC = start_UTC
-
-        if isinstance(end_UTC, str):
-            end_UTC = parser.parse(end_UTC)
-
-            if end_UTC.time() == time(0, 0, 0):
-                end_UTC = end_UTC.date()
-
-        if isinstance(start_UTC, datetime):
-            start_UTC = datetime.combine(start_UTC, time(0, 0, 0))
-
-        if isinstance(end_UTC, datetime):
-            end_UTC = datetime.combine(end_UTC, time(23, 59, 59))
+        else:
+            end_UTC = parse_bound(end_UTC)
 
         if collections is None:
             collections = COLLECTIONS
